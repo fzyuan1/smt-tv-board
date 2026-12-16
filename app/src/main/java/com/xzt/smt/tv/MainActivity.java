@@ -12,6 +12,7 @@ import android.util.Log;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.WindowManager;
+import android.webkit.CookieManager;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
@@ -21,12 +22,24 @@ import android.webkit.WebViewClient;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
 /**
  * SMT 周报看板 · 电视全屏壳
  *
  * 只做一件事：全屏加载线上报表页的「周报看板无人值守模式」(?kiosk=1)，
  * 并定时刷新以拉取最新发布的数据。网页自带 30 秒轮播与刷新后自动恢复全屏，
  * 本 APP 负责电视端的常驻、沉浸全屏、网络自恢复。
+ *
+ * 关键：站点用 cookie 鉴权（sharecode 只在主页 URL 上，资源靠 cookie 放行）。
+ * 电视 WebView 有时不会自动保存/发送该 cookie，导致 CSS/JS/图片全部 403、
+ * 页面退化成无样式的纯文本且显示旧缓存。加载前先手动取一次 cookie 并写入
+ * CookieManager，确保每个资源请求都带鉴权。
  */
 public class MainActivity extends Activity {
 
@@ -35,6 +48,7 @@ public class MainActivity extends Activity {
     // 线上看板地址（?kiosk=1 让网页打开即进全屏轮播，无需遥控器点击）
     private static final String URL =
             "https://smt-report-xzt.app.workbuddy.host/?sharecode=3UGIYDPXMX&kiosk=1";
+    private static final String HOST = "smt-report-xzt.app.workbuddy.host";
 
     // 定时刷新间隔：30 分钟（毫秒）
     private static final long REFRESH_INTERVAL_MS = 30L * 60 * 1000;
@@ -45,12 +59,13 @@ public class MainActivity extends Activity {
     private WebView webView;
     private TextView tvStatus;
     private final Handler handler = new Handler(Looper.getMainLooper());
+    private final ExecutorService io = Executors.newSingleThreadExecutor();
 
     private final Runnable refreshTask = new Runnable() {
         @Override
         public void run() {
             Log.d(TAG, "定时刷新：重新加载最新报表数据");
-            webView.reload();
+            ensureCookieThenLoad();
             handler.postDelayed(this, REFRESH_INTERVAL_MS);
         }
     };
@@ -61,7 +76,7 @@ public class MainActivity extends Activity {
             if (isNetworkAvailable()) {
                 Log.d(TAG, "网络已恢复，重新加载");
                 hideStatus();
-                webView.reload();
+                ensureCookieThenLoad();
             } else {
                 handler.postDelayed(this, RETRY_INTERVAL_MS);
             }
@@ -83,7 +98,7 @@ public class MainActivity extends Activity {
         hideSystemUI();
 
         if (isNetworkAvailable()) {
-            webView.loadUrl(URL);
+            ensureCookieThenLoad();
         } else {
             showStatus("等待网络…");
             handler.postDelayed(retryTask, RETRY_INTERVAL_MS);
@@ -93,13 +108,75 @@ public class MainActivity extends Activity {
         handler.postDelayed(refreshTask, REFRESH_INTERVAL_MS);
     }
 
+    /**
+     * 先请求主页拿到鉴权 cookie 并写入 WebView，再加载页面。
+     * 站点靠 cookie 放行 assets/*，电视 WebView 常因版本/隐私策略不自动保存该 cookie。
+     */
+    private void ensureCookieThenLoad() {
+        io.execute(new Runnable() {
+            @Override
+            public void run() {
+                boolean ok = fetchAndInstallCookie();
+                handler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (!isFinishing()) {
+                            webView.loadUrl(URL);
+                        }
+                    }
+                });
+                if (!ok) Log.w(TAG, "cookie 预取未成功，仍尝试直接加载（可能资源 403）");
+            }
+        });
+    }
+
+    /** 用 HttpURLConnection GET 主页，把 Set-Cookie 解析出来写进 CookieManager。 */
+    private boolean fetchAndInstallCookie() {
+        HttpURLConnection conn = null;
+        try {
+            URL u = new URL(URL);
+            conn = (HttpURLConnection) u.openConnection();
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(15000);
+            conn.setReadTimeout(15000);
+            conn.setInstanceFollowRedirects(true);
+            int code = conn.getResponseCode();
+            String setCookie = conn.getHeaderField("Set-Cookie");
+            Log.d(TAG, "cookie 预取 HTTP " + code + " setCookie=" + (setCookie == null ? "null" : "yes"));
+
+            CookieManager cm = CookieManager.getInstance();
+            cm.setAcceptCookie(true);
+            if (setCookie != null && setCookie.length() > 0) {
+                // 服务器给的是 SameSite=None; Secure cookie，电视旧版 WebView 常拒绝保存，
+                // 所以手动取 name=value 写入（不带 SameSite 属性，同站资源请求必带上）。
+                String[] parts = setCookie.split(";");
+                String nameValue = parts[0].trim();
+                cm.setCookie("https://" + HOST + "/", nameValue);
+            }
+            // 顺带读取响应内容，确保连接被消费、cookie 落盘
+            BufferedReader br = new BufferedReader(new InputStreamReader(
+                    code < 400 ? conn.getInputStream() : conn.getErrorStream(), "UTF-8"));
+            try { while (br.readLine() != null) { } } finally { br.close(); }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                cm.flush();
+            }
+            return code < 400;
+        } catch (Exception e) {
+            Log.w(TAG, "cookie 预取异常: " + e.getMessage());
+            return false;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
     private void configureWebView() {
         WebSettings s = webView.getSettings();
         s.setJavaScriptEnabled(true);                 // 轮播/图表依赖 JS
         s.setDomStorageEnabled(true);                 // 网页用 localStorage 记录播放相位
         s.setDatabaseEnabled(true);
         s.setAllowFileAccess(false);
-        s.setCacheMode(WebSettings.LOAD_DEFAULT);     // 走缓存策略，发布后 builtAt 变化会强制取新数据
+        // 电视端强制走网络，避免旧缓存导致显示上月数据；数据随页面发布，取回即为最新
+        s.setCacheMode(WebSettings.LOAD_NO_CACHE);
         s.setLoadWithOverviewMode(true);
         s.setUseWideViewPort(true);                   // 让页面按桌面宽度渲染，适配电视大屏
         s.setSupportZoom(false);
@@ -110,6 +187,13 @@ public class MainActivity extends Activity {
             s.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
         }
         s.setUserAgentString(s.getUserAgentString() + " SMTTV/1.0 (Kiosk)");
+
+        // 确保 cookie 从一开始就是开启的
+        CookieManager cm = CookieManager.getInstance();
+        cm.setAcceptCookie(true);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            cm.setAcceptThirdPartyCookies(webView, true);
+        }
 
         webView.setWebViewClient(new WebViewClient() {
             @Override
@@ -203,6 +287,7 @@ public class MainActivity extends Activity {
         handler.removeCallbacks(refreshTask);
         handler.removeCallbacks(retryTask);
         handler.removeCallbacks(resetBackCount);
+        io.shutdownNow();
         super.onDestroy();
     }
 }
