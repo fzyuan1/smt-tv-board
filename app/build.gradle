@@ -19,6 +19,8 @@ android {
             minifyEnabled false
         }
         release {
+            // 用 Android Studio 的 Build > Generate Signed Bundle/APK 生成正式签名即可。
+            // 只是电视自用，装 debug 包也完全没问题，可跳过签名直接打包。
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }
@@ -29,3 +31,5 @@ android {
         targetCompatibility JavaVersion.VERSION_1_8
     }
 }
+
+// 只用原生 WebView，不需要 appcompat，避免引入重复的 Kotlin stdlib 导致编译失败

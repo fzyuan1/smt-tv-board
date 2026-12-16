@@ -50,6 +50,15 @@ public class MainActivity extends Activity {
             "https://smt-report-xzt.app.workbuddy.host/?sharecode=3UGIYDPXMX&kiosk=1";
     private static final String HOST = "smt-report-xzt.app.workbuddy.host";
 
+    /**
+     * 每次请求追加时间戳破缓存。站点 HTML 只返回 Last-Modified、没有 Cache-Control，
+     * 电视 WebView 会按启发式规则长期缓存旧页面（表现为重开还是上月的旧界面）。
+     * URL 每次不同可同时绕过 WebView 本地缓存与平台边缘缓存，确保拿到最新代码和数据。
+     */
+    private static String buildUrl() {
+        return URL + "&_t=" + System.currentTimeMillis();
+    }
+
     // 定时刷新间隔：30 分钟（毫秒）
     private static final long REFRESH_INTERVAL_MS = 30L * 60 * 1000;
 
@@ -121,7 +130,7 @@ public class MainActivity extends Activity {
                     @Override
                     public void run() {
                         if (!isFinishing()) {
-                            webView.loadUrl(URL);
+                            webView.loadUrl(buildUrl());
                         }
                     }
                 });
@@ -134,12 +143,14 @@ public class MainActivity extends Activity {
     private boolean fetchAndInstallCookie() {
         HttpURLConnection conn = null;
         try {
-            URL u = new URL(URL);
+            URL u = new URL(buildUrl());
             conn = (HttpURLConnection) u.openConnection();
             conn.setRequestMethod("GET");
             conn.setConnectTimeout(15000);
             conn.setReadTimeout(15000);
             conn.setInstanceFollowRedirects(true);
+            // 禁止 HttpURLConnection 使用响应缓存，cookie 预取必须拿到真实主页
+            conn.setUseCaches(false);
             int code = conn.getResponseCode();
             String setCookie = conn.getHeaderField("Set-Cookie");
             Log.d(TAG, "cookie 预取 HTTP " + code + " setCookie=" + (setCookie == null ? "null" : "yes"));
@@ -188,6 +199,11 @@ public class MainActivity extends Activity {
         }
         s.setUserAgentString(s.getUserAgentString() + " SMTTV/1.0 (Kiosk)");
 
+        // 启动即清 WebView 磁盘/内存缓存，防止上次残留的旧 index/app.js 被复用。
+        // 只清缓存，不清 cookie —— cookie 是站点资源鉴权必需的，随后会重新预取。
+        webView.clearCache(true);
+        Log.d(TAG, "启动清缓存完成，CacheMode=LOAD_NO_CACHE");
+
         // 确保 cookie 从一开始就是开启的
         CookieManager cm = CookieManager.getInstance();
         cm.setAcceptCookie(true);
@@ -201,6 +217,12 @@ public class MainActivity extends Activity {
                 hideStatus();
                 // 页面加载完再强制隐藏一次系统栏，防止刷新后状态栏露出
                 hideSystemUI();
+                // 诊断：确认跑的是新版全屏看板（logcat 过滤 SMTTV 可核对缓存问题）
+                view.evaluateJavascript(
+                    "(function(){try{return JSON.stringify({kiosk:document.documentElement.classList.contains('wb-kiosk-on'),"
+                            + "board:!!document.querySelector('.wb-board.wb-kiosk'),title:document.title});}"
+                            + "catch(e){return 'ERR:'+e.message;}})()",
+                    value -> Log.d(TAG, "页面状态: " + value));
             }
 
             @Override
