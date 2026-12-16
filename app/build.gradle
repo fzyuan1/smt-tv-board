@@ -19,8 +19,6 @@ android {
             minifyEnabled false
         }
         release {
-            // 用 Android Studio 的 Build > Generate Signed Bundle/APK 生成正式签名即可。
-            // 只是电视自用，装 debug 包也完全没问题，可跳过签名直接打包。
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }
@@ -30,8 +28,4 @@ android {
         sourceCompatibility JavaVersion.VERSION_1_8
         targetCompatibility JavaVersion.VERSION_1_8
     }
-}
-
-dependencies {
-    implementation 'androidx.appcompat:appcompat:1.7.0'
 }
